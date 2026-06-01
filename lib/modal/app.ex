@@ -123,6 +123,60 @@ defmodule Modal.App do
     end
   end
 
+  # ── Logs ────────────────────────────────────────────────────────
+
+  @doc """
+  Fetch logs for a deployed app's containers — the same stream the
+  Modal dashboard and `modal app logs` show, including container
+  *startup* failures (a crash-looping deployed Function, a bad image
+  entrypoint) that never surface in `Modal.Sandbox` diagnostics.
+
+  Returns `{:ok, [String.t()]}` — log line chunks across all the app's
+  tasks, in order. One call drains a bounded window of the server-side
+  stream (`AppGetLogs`); poll with `:last_entry_id` to follow.
+
+  ## Options
+
+    * `:timeout_secs` — server-side wait for new entries, in seconds.
+      Default `55.0`. A live tail polls with the deadline; a one-shot
+      "show me what's there" can pass a small value.
+    * `:last_entry_id` — opaque cursor; pass the `entry_id` from a
+      previous batch to fetch only entries after it.
+    * `:function_id` — scope to a single Function's containers.
+
+      {:ok, app} = Modal.App.lookup(client, "my-service")
+      {:ok, lines} = Modal.App.logs(app)
+      IO.puts(Enum.join(lines, ""))
+  """
+  @spec logs(t(), keyword()) :: {:ok, [String.t()]} | {:error, Modal.Error.t()}
+  def logs(%__MODULE__{id: app_id, client: client}, opts \\ []) do
+    request = %Modal.Client.AppGetLogsRequest{
+      app_id: app_id,
+      timeout: Keyword.get(opts, :timeout_secs, 55.0),
+      last_entry_id: Keyword.get(opts, :last_entry_id, ""),
+      function_id: Keyword.get(opts, :function_id, "")
+    }
+
+    with {:ok, batches} <- RPC.stream(client, :AppGetLogs, request) do
+      lines =
+        for batch <- batches,
+            item <- batch.items,
+            (data = item.data) not in [nil, ""],
+            do: data
+
+      {:ok, lines}
+    end
+  end
+
+  @doc "Like `logs/2` but raises on error."
+  @spec logs!(t(), keyword()) :: [String.t()]
+  def logs!(%__MODULE__{} = app, opts \\ []) do
+    case logs(app, opts) do
+      {:ok, lines} -> lines
+      {:error, %Modal.Error{} = err} -> raise err
+    end
+  end
+
   # ── Deploy / publish ────────────────────────────────────────────
 
   @publish_opts [

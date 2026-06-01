@@ -68,6 +68,7 @@ defmodule Modal.RPC do
   # caller's method atom produces a clear FunctionClauseError, not a runtime
   # Map.fetch! crash.
   @methods %{
+    AppGetLogs: :app_get_logs,
     AppGetOrCreate: :app_get_or_create,
     AppList: :app_list,
     AppPublish: :app_publish,

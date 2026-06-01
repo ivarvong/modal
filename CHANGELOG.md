@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Modal.App.logs/2` (+ `logs!/2`) — stream a deployed app's container
+  logs from Elixir, the same stream the dashboard and `modal app logs`
+  show. Crucially surfaces container *startup* failures (crash-looping
+  Functions, bad image entrypoints) that `Modal.Sandbox` diagnostics
+  can't reproduce because they bypass `modal._container_entrypoint`.
+  Returns `{:ok, [String.t()]}`; poll with `:last_entry_id` to follow.
+  Adds `:AppGetLogs` to `Modal.RPC` `@methods`.
 - `:volumes` option on `Modal.Function.deploy_asgi/2`, `deploy_web_server/2`,
   `deploy_function/2`, and `deploy_many/2` — mount `Modal.Volume`s into a
   deployed function's containers, same shape as `Modal.Sandbox.create/2`'s
@@ -30,6 +37,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Modal.Image.get_or_create/3` now transparently re-joins the build-log
+  stream when Modal resets it mid-build (a transport `{:error, _}`, e.g. a
+  gRPC INTERNAL "stream reset by server"). Pulling + unpacking a multi-GB
+  base image — common for GPU/LLM-serving images — can outlive the stream,
+  and the build continues server-side regardless; it reports its own
+  pass/fail in-band, so a stream error is never the build's verdict.
+  Re-joining the same content-addressed `image_id` is idempotent, so the
+  client retries with bounded backoff (up to 5 re-joins) instead of failing
+  a build that is succeeding. Previously a single mid-build reset aborted
+  the whole `get_or_create`.
 - `Modal.Sandbox.exec/3` no longer imposes a hidden 300s per-exec timeout.
   The worker-side `:timeout_secs` (which SIGKILLs the command — surfacing as
   exit 137, sandbox untouched) is now **unset by default**: a command runs
