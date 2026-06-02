@@ -75,6 +75,7 @@ defmodule Modal.RPC do
     AppStop: :app_stop,
     ClassCreate: :class_create,
     ClassGet: :class_get,
+    EnvironmentGetOrCreate: :environment_get_or_create,
     FunctionCallGetDataOut: :function_call_get_data_out,
     ContainerFilesystemExec: :container_filesystem_exec,
     ContainerFilesystemExecGetOutput: :container_filesystem_exec_get_output,

@@ -114,6 +114,32 @@ defmodule Modal.FunctionTest do
              } = fn_struct
     end
 
+    test "mount_client_dependencies follows the resolved builder version" do
+      # A legacy builder (<= 2024.10) means the worker does NOT mount client
+      # deps, so the image must ship `modal` itself — surface that on the wire.
+      Modal.Client.Mock
+      |> expect(:rpc, fn _, :function_precreate, _req, _ ->
+        {:ok, %Modal.Client.FunctionPrecreateResponse{function_id: "fu-1"}}
+      end)
+      |> expect(:rpc, fn _, :function_create, req, _ ->
+        assert req.function.mount_client_dependencies == false
+        {:ok, %Modal.Client.FunctionCreateResponse{function_id: "fu-1"}}
+      end)
+      |> expect(:rpc, fn _, :app_publish, _req, _ ->
+        {:ok, %Modal.Client.AppPublishResponse{}}
+      end)
+
+      assert {:ok, _} =
+               Modal.Function.deploy_asgi(@client,
+                 app: @app,
+                 name: "web",
+                 image_id: "im-test",
+                 module: "entry",
+                 callable: "serve",
+                 builder_version: "2023.12"
+               )
+    end
+
     test "callable defaults to :name when omitted" do
       Modal.Client.Mock
       |> expect(:rpc, fn _, :function_precreate, _req, _ ->
