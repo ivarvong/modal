@@ -8,3 +8,8 @@ config :modal, fs_retry_delay: 0
 # Zero in test so retry tests don't actually sleep — Modal.Backoff
 # short-circuits to 0ms when base_ms is 0.
 config :modal, rpc_retry_base_ms: 0
+# Pin the image builder version in tests so Modal.Environment resolves it
+# locally (no EnvironmentGetOrCreate round-trip), keeping existing Image and
+# deploy mocks unchanged. Modal.EnvironmentTest clears this to exercise the
+# server-resolution path.
+config :modal, image_builder_version: "2025.06"

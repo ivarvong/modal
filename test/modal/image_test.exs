@@ -162,6 +162,33 @@ defmodule Modal.ImageTest do
                Modal.Image.get_or_create(@client, @dockerfile, app_id: "ap-xyz")
     end
 
+    test "sends the resolved builder_version on the request" do
+      # Resolved locally from the test-config override (config/test.exs),
+      # so no EnvironmentGetOrCreate round-trip fires here.
+      Modal.Client.Mock
+      |> expect(:rpc, fn @client, :image_get_or_create, req, _timeout ->
+        assert req.builder_version == "2025.06"
+        {:ok, %Modal.Client.ImageGetOrCreateResponse{image_id: @image_id}}
+      end)
+
+      stub_stream_with([%Modal.Client.ImageJoinStreamingResponse{task_logs: []}])
+
+      assert {:ok, @image_id, :cached} = Modal.Image.get_or_create(@client, @dockerfile)
+    end
+
+    test "an explicit :builder_version opt overrides the default" do
+      Modal.Client.Mock
+      |> expect(:rpc, fn @client, :image_get_or_create, req, _timeout ->
+        assert req.builder_version == "2024.04"
+        {:ok, %Modal.Client.ImageGetOrCreateResponse{image_id: @image_id}}
+      end)
+
+      stub_stream_with([%Modal.Client.ImageJoinStreamingResponse{task_logs: []}])
+
+      assert {:ok, @image_id, :cached} =
+               Modal.Image.get_or_create(@client, @dockerfile, builder_version: "2024.04")
+    end
+
     test "accepts :app (%Modal.App{}) in place of :app_id" do
       app = %Modal.App{id: "ap-xyz", client: @client}
 

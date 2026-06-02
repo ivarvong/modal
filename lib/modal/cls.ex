@@ -161,6 +161,13 @@ defmodule Modal.Cls do
       default: false,
       doc: "Enable Modal's internal IPv6 mesh for peer-to-peer between containers."
     ],
+    builder_version: [
+      type: :string,
+      doc:
+        "Pin the image builder version of `:image_id` (e.g. `\"2025.06\"`). Gates " <>
+          "runtime client-dep mounting (> `2024.10`). Defaults to the `Modal.Image` resolution."
+    ],
+    environment_name: [type: :string, default: ""],
     publish: [type: :boolean, default: true]
   ]
 
@@ -328,7 +335,9 @@ defmodule Modal.Cls do
     with {:ok, pre_resp} <-
            tagged(:precreate, RPC.call(client, :FunctionPrecreate, precreate_req)),
          function_id = pre_resp.function_id,
-         function_def = build_class_function(validated, callable, method_defs, app),
+         {:ok, builder_version} <- Modal.Environment.image_builder_version(client, validated),
+         function_def =
+           build_class_function(validated, callable, method_defs, app, builder_version),
          create_req = %FunctionCreateRequest{
            function: function_def,
            app_id: app.id,
@@ -370,7 +379,7 @@ defmodule Modal.Cls do
 
   defp tagged(_stage, other), do: other
 
-  defp build_class_function(opts, callable, method_defs, app) do
+  defp build_class_function(opts, callable, method_defs, app, builder_version) do
     base = %Function{
       module_name: opts[:module],
       function_name: "#{callable}.*",
@@ -393,7 +402,9 @@ defmodule Modal.Cls do
       webhook_config: %WebhookConfig{},
       supported_input_formats: [],
       supported_output_formats: [],
-      mount_client_dependencies: true,
+      # Builder > 2024.10 → worker mounts client deps; below that the image
+      # must ship `modal` itself. Matches Modal.Function / the Python SDK.
+      mount_client_dependencies: Modal.Environment.mounts_client_dependencies?(builder_version),
       _experimental_concurrent_cancellations: true,
       secret_ids: opts[:secret_ids],
       timeout_secs: opts[:timeout_secs],

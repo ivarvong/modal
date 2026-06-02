@@ -69,6 +69,13 @@ defmodule Modal.Image do
       invocation per complete line (typical for prefixing or per-line
       logging), wrap the callback with `Modal.Image.line_buffered/1`.
       Default: no-op.
+    * `:builder_version` — pin Modal's image builder version (e.g.
+      `"2025.06"`). Defaults to `MODAL_IMAGE_BUILDER_VERSION`, then
+      `config :modal, :image_builder_version`, then the environment's
+      server-configured version. Left unset, the server uses the deprecated
+      legacy builder (skips `WORKDIR`, restarts on stream reset).
+    * `:environment_name` — environment whose configured builder version to
+      resolve when none is set explicitly. Default: workspace default.
 
   ## Failures
 
@@ -90,9 +97,19 @@ defmodule Modal.Image do
           {:ok, String.t(), :cached | :built} | {:error, Modal.Error.t()}
   def get_or_create(client, dockerfile_commands, opts \\ []) do
     with {:ok, app_id} <- resolve_app_id_or_blank(opts),
-         {:ok, on_log} <- validate_on_log(Keyword.get(opts, :on_log, fn _chunk -> :ok end)) do
+         {:ok, on_log} <- validate_on_log(Keyword.get(opts, :on_log, fn _chunk -> :ok end)),
+         {:ok, builder_version} <- Modal.Environment.image_builder_version(client, opts) do
       image = %Modal.Client.Image{dockerfile_commands: dockerfile_commands}
-      request = %Modal.Client.ImageGetOrCreateRequest{image: image, app_id: app_id}
+
+      request = %Modal.Client.ImageGetOrCreateRequest{
+        image: image,
+        app_id: app_id,
+        # Pin the builder version explicitly. Left empty, the server falls
+        # back to the deprecated legacy builder (skips WORKDIR, restarts the
+        # build from scratch on a stream reset) regardless of the workspace
+        # setting. Resolved via Modal.Environment to match the Python SDK.
+        builder_version: builder_version
+      }
 
       with {:ok, resp} <- RPC.call(client, :ImageGetOrCreate, request),
            {:ok, status} <- await_build(client, resp.image_id, on_log) do

@@ -293,6 +293,21 @@ defmodule Modal.Function do
       the Python side.
       """
     ],
+    builder_version: [
+      type: :string,
+      doc: """
+      Pin the image builder version Modal used for `:image_id` (e.g.
+      `"2025.06"`). Governs whether the worker mounts the modal client into
+      the container at runtime (builder > `2024.10`) vs. requiring the image
+      to `pip install modal`. Defaults to the resolution in `Modal.Image`
+      (env var / app config / the environment's configured version), so you
+      normally only set this if you also passed it to `Modal.Image.get_or_create/3`.
+      """
+    ],
+    environment_name: [
+      type: :string,
+      doc: "Environment whose configured image builder version to resolve. Defaults to the workspace default."
+    ],
     publish: [
       type: :boolean,
       default: true,
@@ -1057,9 +1072,10 @@ defmodule Modal.Function do
       supported_output_formats: output_formats
     }
 
-    with {:ok, pre_resp} <- RPC.call(client, :FunctionPrecreate, precreate_req),
+    with {:ok, builder_version} <- Modal.Environment.image_builder_version(client, validated),
+         {:ok, pre_resp} <- RPC.call(client, :FunctionPrecreate, precreate_req),
          function_id = pre_resp.function_id,
-         function_def = build_function(validated, callable, webhook, app),
+         function_def = build_function(validated, callable, webhook, app, builder_version),
          create_req = %FunctionCreateRequest{
            function: function_def,
            app_id: app.id,
@@ -1083,7 +1099,7 @@ defmodule Modal.Function do
     end
   end
 
-  defp build_function(opts, callable, webhook, app) do
+  defp build_function(opts, callable, webhook, app, builder_version) do
     {input_formats, output_formats} =
       if webhook do
         {@asgi_input_formats, @asgi_output_formats}
@@ -1106,11 +1122,12 @@ defmodule Modal.Function do
       webhook_config: webhook,
       supported_input_formats: input_formats,
       supported_output_formats: output_formats,
-      # Required for the 2024.10+ image builder line — Modal's worker
-      # mounts its own client deps into the container at runtime rather
-      # than expecting them in the user's image. Matches Python SDK's
-      # behaviour (_functions.py:957-959).
-      mount_client_dependencies: true,
+      # Modal's worker mounts its own client deps into the container at
+      # runtime only for the 2024.10+ image builder line; below that the
+      # image must `pip install modal` itself or the container crash-loops
+      # on `No module named 'modal'`. Gate on the resolved builder version,
+      # matching the Python SDK (_functions.py:957-959).
+      mount_client_dependencies: Modal.Environment.mounts_client_dependencies?(builder_version),
       _experimental_concurrent_cancellations: true,
       secret_ids: opts[:secret_ids],
       timeout_secs: opts[:timeout_secs],

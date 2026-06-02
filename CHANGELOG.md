@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   can't reproduce because they bypass `modal._container_entrypoint`.
   Returns `{:ok, [String.t()]}`; poll with `:last_entry_id` to follow.
   Adds `:AppGetLogs` to `Modal.RPC` `@methods`.
+- `:builder_version` / `:environment_name` options on `Modal.Image.get_or_create/3`
+  and the `Modal.Function` / `Modal.Cls` deploys — pin the image builder version
+  (e.g. `"2025.06"`) per call. Also reads `MODAL_IMAGE_BUILDER_VERSION` and
+  `config :modal, :image_builder_version`. Adds `:EnvironmentGetOrCreate` to
+  `Modal.RPC` `@methods`.
 - `:volumes` option on `Modal.Function.deploy_asgi/2`, `deploy_web_server/2`,
   `deploy_function/2`, and `deploy_many/2` — mount `Modal.Volume`s into a
   deployed function's containers, same shape as `Modal.Sandbox.create/2`'s
@@ -47,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client retries with bounded backoff (up to 5 re-joins) instead of failing
   a build that is succeeding. Previously a single mid-build reset aborted
   the whole `get_or_create`.
+- Image builds now pin a **builder version** instead of sending it empty. Empty made the server fall back to the deprecated **legacy** builder regardless of the workspace setting — which skips `WORKDIR` and restarts the build from scratch on a stream reset. The client now resolves the version the way the Python SDK does (`MODAL_IMAGE_BUILDER_VERSION` → `config :modal, :image_builder_version` → the environment's server-configured version via `EnvironmentGetOrCreate`) and sends it on `ImageGetOrCreate`. Relatedly, `mount_client_dependencies` on deployed Functions/Classes is now **gated on builder > 2024.10** (was hardcoded `true`): on a legacy-built image that flag is a silent no-op, so deployed containers crash-looped on `No module named 'modal'`. Upgrade the workspace to `2025.06` at modal.com/settings/image-config (or set the override) to get the modern builder.
 - `Modal.Sandbox.exec/3` no longer imposes a hidden 300s per-exec timeout.
   The worker-side `:timeout_secs` (which SIGKILLs the command — surfacing as
   exit 137, sandbox untouched) is now **unset by default**: a command runs
