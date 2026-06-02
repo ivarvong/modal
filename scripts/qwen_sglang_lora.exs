@@ -181,13 +181,17 @@ defmodule QwenSGLangLoRA do
               %Modal.Volume{id: hf_id, path: @hf_path},
               %Modal.Volume{id: adapters_id, path: @adapters_path}
             ],
-            timeout_secs: 1200
+            # Cold first run = ~6GB model download + 4 epochs; give the sandbox
+            # generous wall-clock.
+            timeout_secs: 1800
           )
 
         try do
           write = "cat > /tmp/train.py <<'PYEOF'\n#{@train_py}\nPYEOF"
           proc = Modal.Sandbox.exec!(sb, ["bash", "-lc", "#{write}\npython3 /tmp/train.py"])
-          res = Modal.ContainerProcess.await!(proc, timeout: 1_150_000)
+          # Client await must exceed the sandbox's own timeout_secs, or it aborts
+          # (and the `after` terminates the sandbox) before training can finish.
+          res = Modal.ContainerProcess.await!(proc, timeout: 1_860_000)
 
           res.stdout
           |> String.split("\n")
@@ -282,7 +286,10 @@ defmodule QwenSGLangLoRA do
     end
   end
 
-  # Cold start: retry through 503s / timeouts until a 200 streams back.
+  # Cold start: a fresh/idle replica answers 503 (and the request may time out)
+  # while it boots + loads the model. We retry ONLY those signals until a 200
+  # streams back; any other status (a 4xx — bad adapter name, invalid payload)
+  # is permanent, so we fail fast instead of spinning to the deadline.
   defp chat!(url, model, prompt), do: chat!(url, model, prompt, now() + 15 * 60 * 1000, 0)
 
   defp chat!(url, model, prompt, deadline, attempts) do
@@ -293,16 +300,35 @@ defmodule QwenSGLangLoRA do
       "temperature" => 0.0
     }
 
-    case Req.post(url <> "/v1/chat/completions", json: body, receive_timeout: 150_000, retry: false) do
+    result = Req.post(url <> "/v1/chat/completions", json: body, receive_timeout: 150_000, retry: false)
+
+    case result do
       {:ok, %Req.Response{status: 200, body: b}} ->
-        get_in(b, ["choices", Access.at(0), "message", "content"])
+        case get_in(b, ["choices", Access.at(0), "message", "content"]) do
+          content when is_binary(content) -> content
+          _ -> raise("200 from model=#{model} but no choices/message/content: #{inspect(b)}")
+        end
+
+      {:ok, %Req.Response{status: 503}} ->
+        # No live replica yet — Modal answers 503 while it cold-starts one.
+        retry_cold_start(url, model, prompt, deadline, attempts, result)
+
+      {:error, _transport} ->
+        # Connection refused / receive timeout while the replica boots.
+        retry_cold_start(url, model, prompt, deadline, attempts, result)
 
       other ->
-        if now() > deadline, do: raise("no 200 for model=#{model}: #{inspect(other)}")
-        if rem(attempts, 4) == 0, do: log("  · warming (#{describe(other)})…")
-        Process.sleep(5_000)
-        chat!(url, model, prompt, deadline, attempts + 1)
+        # A concrete HTTP status other than 200/503 (e.g. 4xx for a bad adapter
+        # name or payload) is permanent — fail fast instead of spinning.
+        raise("non-retryable response for model=#{model}: #{describe(other)}")
     end
+  end
+
+  defp retry_cold_start(url, model, prompt, deadline, attempts, last) do
+    if now() > deadline, do: raise("model=#{model} never became ready: #{describe(last)}")
+    if rem(attempts, 4) == 0, do: log("  · warming (#{describe(last)})…")
+    Process.sleep(5_000)
+    chat!(url, model, prompt, deadline, attempts + 1)
   end
 
   defp upper_ratio(text) do
