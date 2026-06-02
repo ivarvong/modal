@@ -20,6 +20,10 @@
 # 'num_hidden_layers'`). Qwen2.5-3B-Instruct is a dense, first-class LoRA
 # target.
 #
+# It also deploys a tiny hosted chat web app (FastAPI) in front of the model,
+# so you can chat in the browser and toggle the LoRA adapter on/off live. The
+# script prints the chat URL at the end.
+#
 # First run trains (~10-15 min incl. image builds + model download);
 # subsequent runs skip training. Run:
 #
@@ -32,6 +36,9 @@ Mix.install([
 
 defmodule QwenSGLangLoRA do
   @app_name "modal-elixir-qwen-lora"
+  # The chat UI lives in its OWN app so its AppPublish doesn't clobber the
+  # SGLang function's registry (publish replaces an app's whole function set).
+  @chat_app_name "modal-elixir-qwen-lora-chat"
   @fn_name "sglang-lora"
   @port 8000
 
@@ -138,9 +145,13 @@ defmodule QwenSGLangLoRA do
 
     maybe_train!(client, app, hf_id, adapters_id)
 
-    fn_struct = deploy!(client, app, build_serve_image!(client, app), hf_id, adapters_id)
-    verify!(fn_struct)
-    print_live(fn_struct)
+    # SGLang inference server (base + LoRA), then a tiny FastAPI chat UI in
+    # front of it. Two functions in one app, published together.
+    sglang = deploy_sglang!(client, app, build_serve_image!(client, app), hf_id, adapters_id)
+    webchat = deploy_webchat!(client, sglang.web_url)
+
+    verify!(sglang)
+    print_live(webchat, sglang)
   end
 
   # ── Phase 1: train (skipped if the adapter already exists) ───────
@@ -232,8 +243,8 @@ defmodule QwenSGLangLoRA do
     image_id
   end
 
-  defp deploy!(client, app, image_id, hf_id, adapters_id) do
-    log_header("PHASE 2 — deploy on L4")
+  defp deploy_sglang!(client, app, image_id, hf_id, adapters_id) do
+    log_header("PHASE 2 — deploy SGLang (base + LoRA) on L4")
     t = now()
 
     {:ok, fn_struct} =
@@ -266,9 +277,10 @@ defmodule QwenSGLangLoRA do
   defp verify!(%Modal.Function{web_url: url}) do
     log_header("PHASE 3 — route base vs. :#{@adapter} adapter per-request")
     prompt = "In one sentence, what is a black hole?"
+    msgs = [%{"role" => "user", "content" => prompt}]
 
-    base = chat!(url, @model, prompt)
-    lora = chat!(url, "#{@model}:#{@adapter}", prompt)
+    base = complete!(url, @model, msgs, 80)
+    lora = complete!(url, "#{@model}:#{@adapter}", msgs, 80)
 
     log("\n\e[1m  base  (model=#{@model})\e[0m")
     log("    #{base}")
@@ -286,18 +298,21 @@ defmodule QwenSGLangLoRA do
     end
   end
 
-  # Cold start: a fresh/idle replica answers 503 (and the request may time out)
-  # while it boots + loads the model. We retry ONLY those signals until a 200
-  # streams back; any other status (a 4xx — bad adapter name, invalid payload)
-  # is permanent, so we fail fast instead of spinning to the deadline.
-  defp chat!(url, model, prompt), do: chat!(url, model, prompt, now() + 15 * 60 * 1000, 0)
+  # One OpenAI chat completion against `model` with a full `messages` list
+  # (so it works for single-shot verify AND multi-turn chat). Cold start: a
+  # fresh/idle replica answers 503 (and the request may time out) while it
+  # boots + loads the model; we retry ONLY those signals until a 200 streams
+  # back. Any other status (a 4xx — bad adapter name, invalid payload) is
+  # permanent, so we fail fast instead of spinning to the deadline.
+  defp complete!(url, model, messages, max_tokens),
+    do: complete!(url, model, messages, max_tokens, now() + 15 * 60 * 1000, 0)
 
-  defp chat!(url, model, prompt, deadline, attempts) do
+  defp complete!(url, model, messages, max_tokens, deadline, attempts) do
     body = %{
       "model" => model,
-      "messages" => [%{"role" => "user", "content" => prompt}],
-      "max_tokens" => 80,
-      "temperature" => 0.0
+      "messages" => messages,
+      "max_tokens" => max_tokens,
+      "temperature" => 0.7
     }
 
     result = Req.post(url <> "/v1/chat/completions", json: body, receive_timeout: 150_000, retry: false)
@@ -311,11 +326,11 @@ defmodule QwenSGLangLoRA do
 
       {:ok, %Req.Response{status: 503}} ->
         # No live replica yet — Modal answers 503 while it cold-starts one.
-        retry_cold_start(url, model, prompt, deadline, attempts, result)
+        retry_cold_start(url, model, messages, max_tokens, deadline, attempts, result)
 
       {:error, _transport} ->
         # Connection refused / receive timeout while the replica boots.
-        retry_cold_start(url, model, prompt, deadline, attempts, result)
+        retry_cold_start(url, model, messages, max_tokens, deadline, attempts, result)
 
       other ->
         # A concrete HTTP status other than 200/503 (e.g. 4xx for a bad adapter
@@ -324,11 +339,11 @@ defmodule QwenSGLangLoRA do
     end
   end
 
-  defp retry_cold_start(url, model, prompt, deadline, attempts, last) do
+  defp retry_cold_start(url, model, messages, max_tokens, deadline, attempts, last) do
     if now() > deadline, do: raise("model=#{model} never became ready: #{describe(last)}")
     if rem(attempts, 4) == 0, do: log("  · warming (#{describe(last)})…")
     Process.sleep(5_000)
-    chat!(url, model, prompt, deadline, attempts + 1)
+    complete!(url, model, messages, max_tokens, deadline, attempts + 1)
   end
 
   defp upper_ratio(text) do
@@ -342,23 +357,186 @@ defmodule QwenSGLangLoRA do
 
   defp pct(r), do: "#{round(r * 100)}%"
 
-  defp print_live(%Modal.Function{web_url: base}) do
+  # ── Phase 4: hosted chat UI (FastAPI in front of the model) ──────
+  # A tiny FastAPI app: serves a single-page chat UI at `/`, and proxies
+  # POST /api/chat to the SGLang endpoint server-side (so the browser never
+  # cross-origins to it). It reads SGLANG_URL from the env (baked at build),
+  # picks base vs. base:adapter from the UI's toggle, and retries through the
+  # SGLang cold-start 503s so the first message just shows a spinner.
+  @webchat_py ~S"""
+  import asyncio
+  import os
+  import time
+
+  import httpx
+  from fastapi import FastAPI, Request
+  from fastapi.responses import HTMLResponse, JSONResponse
+
+  SGLANG = os.environ["SGLANG_URL"].rstrip("/")
+  MODEL = "Qwen/Qwen2.5-3B-Instruct"
+  ADAPTER = "shout"
+
+  app = FastAPI()
+
+  PAGE = r'''<!doctype html>
+  <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen2.5-3B on Modal</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { font: 15px/1.5 system-ui, -apple-system, sans-serif; margin: 0; background:#0d1117; color:#e6edf3; }
+    header { padding:14px 18px; border-bottom:1px solid #30363d; display:flex; align-items:center; gap:12px; }
+    header h1 { font-size:15px; margin:0; font-weight:600; }
+    .spacer { flex:1; }
+    .toggle { font-size:13px; color:#8b949e; display:flex; gap:6px; align-items:center; cursor:pointer; }
+    #log { max-width:760px; margin:0 auto; padding:18px 18px 90px; }
+    .msg { margin:10px 0; display:flex; }
+    .msg .b { padding:9px 13px; border-radius:13px; white-space:pre-wrap; max-width:82%; }
+    .user { justify-content:flex-end; }
+    .user .b { background:#1f6feb; color:#fff; }
+    .bot .b { background:#161b22; border:1px solid #30363d; }
+    form { position:fixed; left:0; right:0; bottom:0; background:#0d1117; border-top:1px solid #30363d; padding:12px; display:flex; gap:8px; }
+    .row { display:flex; gap:8px; max-width:760px; margin:0 auto; width:100%; }
+    input[type=text] { flex:1; padding:10px 12px; border-radius:10px; border:1px solid #30363d; background:#010409; color:#e6edf3; font:inherit; }
+    button { padding:10px 16px; border-radius:10px; border:0; background:#238636; color:#fff; font:inherit; cursor:pointer; }
+    button:disabled { opacity:.5; cursor:default; }
+  </style></head>
+  <body>
+  <header>
+    <h1>Qwen2.5-3B <span style="color:#8b949e;font-weight:400">· SGLang on Modal</span></h1>
+    <span class="spacer"></span>
+    <label class="toggle"><input type="checkbox" id="shout"> SHOUT (LoRA adapter)</label>
+  </header>
+  <div id="log"></div>
+  <form id="f"><div class="row">
+    <input type="text" id="t" placeholder="Message Qwen2.5-3B..." autocomplete="off" autofocus>
+    <button id="send">Send</button>
+  </div></form>
+  <script>
+  const log=document.getElementById('log'),f=document.getElementById('f'),t=document.getElementById('t'),
+        send=document.getElementById('send'),shout=document.getElementById('shout');
+  let messages=[];
+  function add(role,text){
+    const d=document.createElement('div');d.className='msg '+(role==='user'?'user':'bot');
+    const b=document.createElement('div');b.className='b';b.textContent=text;
+    d.appendChild(b);log.appendChild(d);window.scrollTo(0,document.body.scrollHeight);return b;
+  }
+  f.onsubmit=async(e)=>{
+    e.preventDefault();
+    const text=t.value.trim();if(!text)return;
+    t.value='';add('user',text);messages.push({role:'user',content:text});
+    send.disabled=true;
+    const bubble=add('bot','...');
+    try{
+      const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({messages:messages,mode:shout.checked?'shout':'base'})});
+      const j=await r.json();
+      if(j.content){bubble.textContent=j.content;messages.push({role:'assistant',content:j.content});}
+      else{bubble.textContent='[ '+(j.error||('error '+r.status))+' ]';}
+    }catch(err){bubble.textContent='[ '+err+' ]';}
+    send.disabled=false;t.focus();
+  };
+  </script>
+  </body></html>'''
+
+
+  @app.get("/")
+  def index():
+      return HTMLResponse(PAGE)
+
+
+  @app.post("/api/chat")
+  async def api_chat(req: Request):
+      data = await req.json()
+      mode = data.get("mode", "base")
+      model = f"{MODEL}:{ADAPTER}" if mode == "shout" else MODEL
+      payload = {"model": model, "messages": data.get("messages", []),
+                 "max_tokens": 512, "temperature": 0.7}
+      deadline = time.time() + 170
+      async with httpx.AsyncClient(timeout=170.0) as client:
+          while True:
+              try:
+                  r = await client.post(f"{SGLANG}/v1/chat/completions", json=payload)
+              except httpx.RequestError:
+                  if time.time() > deadline:
+                      return JSONResponse({"error": "model unreachable"}, status_code=502)
+                  await asyncio.sleep(3)
+                  continue
+              if r.status_code == 503:
+                  if time.time() > deadline:
+                      return JSONResponse({"error": "model still warming, retry"}, status_code=503)
+                  await asyncio.sleep(3)
+                  continue
+              if r.status_code != 200:
+                  return JSONResponse({"error": f"upstream {r.status_code}"}, status_code=502)
+              return JSONResponse({"content": r.json()["choices"][0]["message"]["content"]})
+
+
+  def serve():
+      return app
+  """
+
+  defp deploy_webchat!(client, sglang_url) do
+    log_header("PHASE 4 — hosted chat UI (FastAPI) in front of the model")
+    t = now()
+
+    {:ok, chat_app} = Modal.App.lookup(client, @chat_app_name)
+
+    {:ok, image_id, status} =
+      Modal.Image.get_or_create(
+        client,
+        [
+          "FROM python:3.12-slim",
+          # `modal` is required: Modal boots the container via
+          # `python -m modal._container_entrypoint`, and the runtime client-dep
+          # mount doesn't reach this image's python (verified — the container
+          # crash-loops on `No module named 'modal'` without it).
+          "RUN pip install --no-cache-dir fastapi httpx modal",
+          # Bake the SGLang endpoint the proxy forwards to (stable per app).
+          "ENV SGLANG_URL=#{sglang_url}",
+          "WORKDIR /root",
+          "ENV PYTHONPATH=/root"
+        ] ++ ["RUN cat > /root/webchat.py <<'PYEOF'\n#{@webchat_py}\nPYEOF"],
+        app: chat_app,
+        on_log: Modal.Image.line_buffered(fn l -> IO.puts(:stderr, IO.ANSI.format([:faint, "  | ", :reset, l])) end)
+      )
+
+    log("  ✓ chat image: #{image_id} [#{status}]")
+
+    {:ok, fn_struct} =
+      Modal.Function.deploy_asgi(client,
+        app: chat_app,
+        name: "chat",
+        image_id: image_id,
+        module: "webchat",
+        callable: "serve",
+        target_concurrent_inputs: 8,
+        # /api/chat may wait out the SGLang cold-start (~90s) before replying.
+        timeout_secs: 200,
+        idle_timeout_secs: 10 * 60
+      )
+
+    log("  ✓ chat UI deployed in #{elapsed(t)} → #{fn_struct.web_url}")
+    fn_struct
+  end
+
+  defp print_live(%Modal.Function{web_url: chat_url}, %Modal.Function{web_url: sglang_url}) do
     log_header("LIVE")
 
     log("""
-      Base + LoRA adapter on one L4. Same URL, route per-request via the
-      OpenAI `model` field (SGLang's base:adapter syntax):
+      \e[1m▶ Open the chat app in your browser:\e[0m
 
-        # base model
-        curl #{base}/v1/chat/completions -H 'Content-Type: application/json' \\
-          -d '{"model":"#{@model}","messages":[{"role":"user","content":"hi"}]}'
+          #{chat_url}
 
-        # the ALL-CAPS LoRA adapter
-        curl #{base}/v1/chat/completions -H 'Content-Type: application/json' \\
-          -d '{"model":"#{@model}:#{@adapter}","messages":[{"role":"user","content":"hi"}]}'
+      Toggle "SHOUT (LoRA adapter)" to route requests to the fine-tuned
+      adapter instead of the base model — same GPU, switched per request.
+      First message cold-starts the model (~90s); after that it's fast.
 
-      The adapter persists on the #{inspect(@adapters_vol)} Volume; the base
-      model scales to zero when idle.
+      Under the hood, the raw OpenAI-compatible SGLang endpoint:
+
+          #{sglang_url}/v1/chat/completions   (model: "#{@model}" or "#{@model}:#{@adapter}")
+
+      Both scale to zero when idle; the adapter persists on the
+      #{inspect(@adapters_vol)} Volume.
     """)
   end
 
