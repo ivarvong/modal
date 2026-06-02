@@ -108,6 +108,40 @@ defmodule Modal.ImageTest do
       assert_received {:log, "ERROR: layer build failed\n"}
     end
 
+    test "re-joins the build stream after a transient transport reset" do
+      stub_get_or_create()
+
+      log = %Modal.Client.TaskLogs{data: "Unpacking image...\n"}
+      reset = %Modal.Error{kind: :grpc, code: 13, message: ":stream_error: stream reset by server"}
+
+      Modal.Client.Mock
+      # First join: Modal resets the long-lived stream mid-build.
+      |> expect(:stream_rpc_reduce, fn @client, :image_join_streaming, _req, _init, _red, _t ->
+        {:error, reset}
+      end)
+      # Re-join: the same content-addressed build completes with logs.
+      |> expect(:stream_rpc_reduce, fn @client, :image_join_streaming, _req, init, reducer, _t ->
+        resp = %Modal.Client.ImageJoinStreamingResponse{task_logs: [log]}
+        {:ok, Enum.reduce_while([resp], init, reducer)}
+      end)
+
+      assert {:ok, @image_id, :built} = Modal.Image.get_or_create(@client, @dockerfile)
+    end
+
+    test "propagates the error after exhausting build-stream re-joins" do
+      stub_get_or_create()
+
+      reset = %Modal.Error{kind: :grpc, code: 13, message: "stream reset by server"}
+
+      Modal.Client.Mock
+      |> stub(:stream_rpc_reduce, fn @client, :image_join_streaming, _req, _init, _red, _t ->
+        {:error, reset}
+      end)
+
+      assert {:error, %Modal.Error{kind: :grpc, code: 13}} =
+               Modal.Image.get_or_create(@client, @dockerfile)
+    end
+
     test "returns :validation error when :on_log isn't a 1-arity function" do
       assert {:error, %Modal.Error{kind: :validation, message: msg}} =
                Modal.Image.get_or_create(@client, @dockerfile, on_log: "not a function")

@@ -78,12 +78,15 @@ defmodule Modal.ErrorPathsTest do
                Modal.Image.get_or_create(@client, ["FROM scratch"])
     end
 
-    test "returns error when ImageJoinStreaming stream itself fails" do
+    test "returns error when ImageJoinStreaming stream keeps failing" do
+      # await_build re-joins a reset build stream (bounded), so the stub
+      # returns the error on every attempt and we assert it propagates
+      # once the re-joins are exhausted.
       Modal.Client.Mock
       |> expect(:rpc, fn _, :image_get_or_create, _, _ ->
         {:ok, %Modal.Client.ImageGetOrCreateResponse{image_id: "im-x"}}
       end)
-      |> expect(:stream_rpc_reduce, fn _, :image_join_streaming, _, _, _, _ ->
+      |> stub(:stream_rpc_reduce, fn _, :image_join_streaming, _, _, _, _ ->
         {:error, Modal.Error.grpc(4, "deadline exceeded")}
       end)
 

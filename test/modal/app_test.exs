@@ -130,6 +130,61 @@ defmodule Modal.AppTest do
     end
   end
 
+  describe "logs/2" do
+    @app %Modal.App{id: "ap-logs", name: "svc", client: @client}
+
+    test "flattens TaskLogsBatch items into ordered log line chunks" do
+      Modal.Client.Mock
+      |> expect(:stream_rpc, fn @client, :app_get_logs, req, _timeout ->
+        assert req.app_id == "ap-logs"
+        assert req.timeout == 55.0
+        assert req.last_entry_id == ""
+
+        {:ok,
+         [
+           %Modal.Client.TaskLogsBatch{
+             items: [
+               %Modal.Client.TaskLogs{data: "No module named 'modal'\n"},
+               %Modal.Client.TaskLogs{data: ""},
+               %Modal.Client.TaskLogs{data: "Runner failed with exit code: 1\n"}
+             ]
+           },
+           %Modal.Client.TaskLogsBatch{items: [%Modal.Client.TaskLogs{data: "crash-looping\n"}]}
+         ]}
+      end)
+
+      assert {:ok, lines} = Modal.App.logs(@app)
+
+      assert lines == [
+               "No module named 'modal'\n",
+               "Runner failed with exit code: 1\n",
+               "crash-looping\n"
+             ]
+    end
+
+    test "passes :last_entry_id, :timeout_secs, and :function_id through" do
+      Modal.Client.Mock
+      |> expect(:stream_rpc, fn @client, :app_get_logs, req, _timeout ->
+        assert req.last_entry_id == "entry-7"
+        assert req.timeout == 5.0
+        assert req.function_id == "fu-1"
+        {:ok, []}
+      end)
+
+      assert {:ok, []} =
+               Modal.App.logs(@app, last_entry_id: "entry-7", timeout_secs: 5.0, function_id: "fu-1")
+    end
+
+    test "logs!/2 raises on error" do
+      Modal.Client.Mock
+      |> expect(:stream_rpc, fn @client, :app_get_logs, _req, _timeout ->
+        {:error, Modal.Error.grpc(14, "unavailable")}
+      end)
+
+      assert_raise Modal.Error, fn -> Modal.App.logs!(@app) end
+    end
+  end
+
   # ── resolve_app_id/1 ────────────────────────────────────────────
 
   describe "resolve_app_id/1" do

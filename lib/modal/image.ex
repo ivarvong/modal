@@ -150,7 +150,27 @@ defmodule Modal.Image do
   # the first non-success result status; otherwise runs to completion
   # and reports `:built` vs. `:cached` based on whether any task_logs
   # were observed (cached builds emit none).
-  defp await_build(client, image_id, on_log) do
+  # `ImageJoinStreaming` is a long-lived stream that can run for minutes
+  # while a large base image (e.g. a multi-GB CUDA image for LLM serving)
+  # is pulled and unpacked. Modal occasionally resets that stream mid
+  # build — it surfaces here as a transport `{:error, _}`, typically a
+  # gRPC INTERNAL "stream reset by server" (code 13, which `call/4`
+  # deliberately treats as non-retryable for unary RPCs).
+  #
+  # The build itself is unaffected: it continues server-side, is
+  # content-addressed, and reports its own success/failure *in band* via
+  # the `failure` field (the `{:ok, %{failure: ...}}` branch below). So a
+  # `{:error, _}` from this stream is *always* a transport failure, never
+  # the build's verdict — which makes re-joining the same `image_id`
+  # idempotent. We transparently reconnect with bounded backoff rather
+  # than failing a build that is succeeding on the server. (This can't
+  # live in generic `stream_reduce/6`: most streams aren't resumable —
+  # cf. the `call_no_retry/4` poll-style RPCs.)
+  @max_build_stream_rejoins 5
+
+  defp await_build(client, image_id, on_log), do: await_build(client, image_id, on_log, 0)
+
+  defp await_build(client, image_id, on_log, attempt) do
     request = %Modal.Client.ImageJoinStreamingRequest{
       image_id: image_id,
       timeout: 1800.0,
@@ -169,10 +189,25 @@ defmodule Modal.Image do
         Logger.error("[modal] image build failed: #{status}")
         {:error, Modal.Error.image_build_failed(status, logs)}
 
+      {:error, reason} when attempt < @max_build_stream_rejoins ->
+        Logger.warning(
+          "[modal] image build stream interrupted (#{describe_error(reason)}); re-joining " <>
+            "build #{image_id} (attempt #{attempt + 1}/#{@max_build_stream_rejoins})"
+        )
+
+        Process.sleep(Modal.Backoff.delay(attempt, build_rejoin_base_ms(), 30_000))
+        await_build(client, image_id, on_log, attempt + 1)
+
       {:error, reason} ->
         {:error, reason}
     end
   end
+
+  # Reuse the same knob `call/4` retries use, so tests that set
+  # `rpc_retry_base_ms: 0` drive re-joins with zero backoff.
+  defp build_rejoin_base_ms, do: Application.get_env(:modal, :rpc_retry_base_ms, 1_000)
+
+  defp describe_error(%Modal.Error{kind: kind, code: code}), do: "#{kind}/#{inspect(code)}"
 
   # Build a stream-reduce reducer that:
   #   1. Streams every non-empty task_log chunk through `:on_log` for
